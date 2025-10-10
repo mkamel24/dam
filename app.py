@@ -7,7 +7,7 @@
 #   Right = Reference sketch (auto-fit, with upload fallback)
 #   Bottom = Predict, Clear, Recall, Save Inputs (JSON), Load Inputs (JSON)
 # Tabs:
-#   Predict, Batch, History, About
+#   Predict, Batch, History
 #
 # Notes:
 #   • Deterministic CPU predictions; cached model; 7 features X1..X7
@@ -26,6 +26,7 @@ import streamlit as st
 from PIL import Image
 import joblib
 import matplotlib.pyplot as plt  # (not used, but kept for easy future plots)
+import requests  # for optional GitHub fallback download
 
 # ==============================
 # Page / Theme Config
@@ -266,21 +267,43 @@ def find_local_image() -> Image.Image | None:
 # ==============================
 # Model management (upload or path)
 # ==============================
+MODEL_URL = "https://raw.githubusercontent.com/mkamel24/dam/main/models/CatBoost.joblib"
+MODEL_DEFAULT_PATH = Path("models/CatBoost.joblib")
+
+
+def ensure_model_file(path: Path, url: str) -> Path:
+    """Ensure a local model file exists; if missing, try to download from GitHub raw."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists() and path.stat().st_size > 0:
+        return path
+    # Try GitHub fallback
+    try:
+        r = requests.get(url, timeout=60)
+        r.raise_for_status()
+        path.write_bytes(r.content)
+        return path
+    except Exception as e:
+        raise FileNotFoundError(f"Model not found at {path} and could not download from {url}: {e}")
+
+
 @st.cache_resource(show_spinner=False)
 def load_model(uploaded_bytes: bytes | None, local_path: str | None):
-    """Load a joblib model from uploaded file or local path; return (model, expected_feature_names)."""
+    """Load a joblib model from uploaded file, local path, or GitHub fallback; return (model, expected_feature_names)."""
+    # 1) Uploaded file wins
     if uploaded_bytes:
         m = joblib.load(BytesIO(uploaded_bytes))
         expected = _lock_model_deterministic(m)
         return m, expected
-    if local_path:
-        path = Path(local_path)
-        if not path.exists():
-            raise FileNotFoundError(f"Model path not found: {path}")
-        m = joblib.load(path)
-        expected = _lock_model_deterministic(m)
-        return m, expected
-    raise FileNotFoundError("No model provided. Upload a .joblib file or enter a valid local path.")
+
+    # 2) Local path or default repo path
+    path = Path(local_path) if local_path else MODEL_DEFAULT_PATH
+    if not path.exists():
+        # 3) Fallback: try to fetch from GitHub
+        path = ensure_model_file(MODEL_DEFAULT_PATH, MODEL_URL)
+
+    m = joblib.load(path)
+    expected = _lock_model_deterministic(m)
+    return m, expected
 
 
 def predict_one(values_dict, model, expected):
@@ -319,7 +342,7 @@ st.title(APP_TITLE)
 st.caption("Interactive CatBoost-based seepage discharge predictor (q, m³/s/m). Upload your model or point to a local path.")
 
 # Tabs
-tab_predict, tab_batch, tab_hist, tab_about = st.tabs(["Predict", "Batch", "History", "About"]) 
+tab_predict, tab_batch, tab_hist = st.tabs(["Predict", "Batch", "History"]) 
 
 # ==============================
 # PREDICT TAB
@@ -335,7 +358,7 @@ with tab_predict:
             if up_model is not None:
                 st.session_state.model_bytes = up_model.read()
         with c2:
-            model_path_str = st.text_input("Or local model path (optional)", value="")
+            model_path_str = st.text_input("Or local model path (optional)", value="models/CatBoost.joblib")
 
         # Try to load model lazily only when predicting
 
@@ -518,23 +541,3 @@ with tab_hist:
         if st.button("Clear History"):
             st.session_state.history = []
             st.rerun()
-
-# ==============================
-# ABOUT TAB (no authors / citations)
-# ==============================
-with tab_about:
-    st.markdown("### About the App")
-    st.markdown(
-        f"""
-        <div style="font-size:22px; font-weight:800; line-height:1.25;">{APP_TITLE}</div>
-        <div class="muted" style="margin-top:.5rem;">This minimalist GUI deploys a CatBoost (or compatible) regression model\n
-        for predicting seepage discharge <em>q</em> (m³/s/m) in heterogeneous earth-fill dams on permeable foundations.\n
-        Upload your trained <code>.joblib</code> model and interactively explore predictions.</div>
-        """,
-        unsafe_allow_html=True,
-    )
-    st.markdown(
-        "- **Inputs**: X1..X7 with scientific-notation support.\n\n"
-        "- **Deterministic**: single-thread CPU predictions for reproducibility.\n\n"
-        "- **Batch**: CSV → CSV with aligned columns and formatted outputs."
-    )
