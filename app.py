@@ -1,19 +1,21 @@
 # -*- coding: utf-8 -*-
 # Streamlit GUI for: Seepage Discharge through Earthen Dam – Smart Predictor
-# Title: Metaheuristic Driven CatBoost for Accurate Seepage Prediction in Heterogeneous
-#        Earth-Fill Dams on Permeable Foundations
+# Title (per user): Metaheuristic Driven CatBoost for Accurate Seepage Prediction in Heterogeneous Earth-Fill Dams on Permeable Foundations
 #
+# Layout:
+#   Left  = Inputs + big prediction readout
+#   Right = Reference sketch (auto-fit, with upload fallback)
+#   Bottom = Predict, Clear, Recall, Save Inputs (JSON), Load Inputs (JSON)
 # Tabs:
 #   Predict, Batch, History
 #
 # Notes:
 #   • Deterministic CPU predictions; cached model; 7 features X1..X7
 #   • Scientific-notation parser (e.g., 1e-3, 1.2×10^-3, 1.2*10^-3, etc.)
-#   • No authors/citations
+#   • No authors or paper citations (as requested)
 
 import os
 import json
-import traceback
 from io import BytesIO
 from pathlib import Path
 from datetime import datetime
@@ -24,7 +26,7 @@ import streamlit as st
 from PIL import Image
 import joblib
 import matplotlib.pyplot as plt  # (not used, but kept for easy future plots)
-import requests  # for GitHub fallback download
+import requests  # for optional GitHub fallback download
 
 # ==============================
 # Page / Theme Config
@@ -42,12 +44,12 @@ st.markdown(
       @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;800&family=Source+Serif+4:wght@700&display=swap');
 
       :root {
-        --ui-bg: #ffffff;
-        --ui-card: #ffffff;
-        --ui-border: #d7d7d7;
-        --ui-text: #111111;
-        --ui-text-muted: #666666;
-        --ui-accent: #000000;
+        --ui-bg: #ffffff;          /* background */
+        --ui-card: #ffffff;        /* cards */
+        --ui-border: #d7d7d7;      /* borders */
+        --ui-text: #111111;        /* main text */
+        --ui-text-muted: #666666;  /* muted text */
+        --ui-accent: #000000;      /* accent (black) */
       }
 
       .stApp { background: var(--ui-bg); color: var(--ui-text); }
@@ -151,6 +153,7 @@ TOOLTIPS = {
     'X6': "Permeability ratio of core to shell (dimensionless).",
     'X7': "Permeability of foundation material (m/s).",
 }
+# Provide generous numeric ranges and defaults (adjust to your dataset as needed)
 FEATURE_RANGES = {
     'X1': (0.1, 50.0, 1.027),
     'X2': (0.1, 50.0, 1.0),
@@ -182,6 +185,7 @@ IMAGE_CANDIDATES = [
 # ==============================
 # Helpers
 # ==============================
+
 def parse_number(s: str) -> float:
     """Parse normal floats and scientific notation including forms like:
     1e-3, 1E-3, 1.2×10^-3, 1.2x10^-3, 1.2 * 10^-3, 1.2·10^-3
@@ -209,6 +213,7 @@ def parse_number(s: str) -> float:
         a = float(a_str); b = int(b_str); return a * (10 ** b)
     raise ValueError(f"Invalid number: {s}")
 
+
 def _lock_model_deterministic(model):
     """Force single-thread CPU prediction & return expected feature names if available."""
     expected = None
@@ -230,14 +235,17 @@ def _lock_model_deterministic(model):
                 expected = None
     return expected
 
+
 def _ordered_df(values: dict, expected_names):
     """Build 1-row DataFrame with correct column order."""
     cols = list(map(str, expected_names)) if expected_names else FEATURE_KEYS[:]
     row = [values[c] for c in cols]
     return pd.DataFrame([row], columns=cols).astype(np.float32)
 
+
 def json_download_bytes(obj) -> BytesIO:
     buf = BytesIO(); buf.write(json.dumps(obj, indent=2).encode("utf-8")); buf.seek(0); return buf
+
 
 def clip_to_bounds(vals: list[float]) -> list[float]:
     out = []
@@ -245,6 +253,7 @@ def clip_to_bounds(vals: list[float]) -> list[float]:
         lo, hi, _ = FEATURE_RANGES[k]
         out.append(min(max(float(v), lo), hi))
     return out
+
 
 def find_local_image() -> Image.Image | None:
     for p in IMAGE_CANDIDATES:
@@ -256,10 +265,11 @@ def find_local_image() -> Image.Image | None:
     return None
 
 # ==============================
-# Model management (upload or path + GitHub fallback)
+# Model management (upload or path)
 # ==============================
 MODEL_URL = "https://raw.githubusercontent.com/mkamel24/dam/main/models/CatBoost.joblib"
 MODEL_DEFAULT_PATH = Path("models/CatBoost.joblib")
+
 
 def ensure_model_file(path: Path, url: str) -> Path:
     """Ensure a local model file exists; if missing, try to download from GitHub raw."""
@@ -267,35 +277,80 @@ def ensure_model_file(path: Path, url: str) -> Path:
     if path.exists() and path.stat().st_size > 0:
         return path
     # Try GitHub fallback
-    r = requests.get(url, timeout=60)
-    r.raise_for_status()
-    path.write_bytes(r.content)
-    return path
+    try:
+        r = requests.get(url, timeout=60)
+        r.raise_for_status()
+        path.write_bytes(r.content)
+        return path
+    except Exception as e:
+        raise FileNotFoundError(f"Model not found at {path} and could not download from {url}: {e}")
+
 
 @st.cache_resource(show_spinner=False)
 def load_model(uploaded_bytes: bytes | None, local_path: str | None):
-    """Load a joblib model from uploaded file, local path, or GitHub fallback; return (model, expected_feature_names)."""
+    """Load a model from uploaded file, local path, or GitHub fallback.
+    Tries joblib first; on failure, falls back to CatBoost .cbm loader.
+    Returns (model, expected_feature_names|None).
+    """
+    def _joblib_or_catboost_from_path(p: Path):
+        # Try joblib first
+        try:
+            m = joblib.load(p)
+            expected = _lock_model_deterministic(m)
+            return m, expected
+        except Exception as e_joblib:
+            # Try CatBoost native format
+            try:
+                from catboost import CatBoostRegressor
+                m = CatBoostRegressor()
+                m.load_model(str(p))  # .cbm or JSON
+                expected = _lock_model_deterministic(m)
+                return m, expected
+            except Exception as e_cbm:
+                raise FileNotFoundError(
+                    f"Could not load model from {p}. joblib error: {e_joblib!r}; CatBoost load_model error: {e_cbm!r}"
+                )
+
     # 1) Uploaded file wins
     if uploaded_bytes:
-        m = joblib.load(BytesIO(uploaded_bytes))
-        expected = _lock_model_deterministic(m)
-        return m, expected
+        tmp = MODEL_DEFAULT_PATH  # reuse default path location
+        tmp.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_bytes(uploaded_bytes)
+        return _joblib_or_catboost_from_path(tmp)
 
     # 2) Local path or default repo path
     path = Path(local_path) if local_path else MODEL_DEFAULT_PATH
-    if not path.exists():
+    if not path.exists() or path.stat().st_size == 0:
         # 3) Fallback: try to fetch from GitHub
         try:
             path = ensure_model_file(MODEL_DEFAULT_PATH, MODEL_URL)
         except Exception as e:
             raise FileNotFoundError(f"Model path not found ({path}) and download failed: {e}")
 
+    # Safety: guard against accidentally-downloaded HTML
+    try:
+        head = path.read_bytes()[:64]
+        if head.startswith(b"<!DOCTYPE") or head.startswith(b"<html"):
+            raise FileNotFoundError(
+                f"Downloaded file at {path} appears to be HTML, not a model. Check MODEL_URL."
+            )
+    except Exception:
+        pass
+
+    return _joblib_or_catboost_from_path(path)
+
+    # 2) Local path or default repo path
+    path = Path(local_path) if local_path else MODEL_DEFAULT_PATH
+    if not path.exists():
+        # 3) Fallback: try to fetch from GitHub
+        path = ensure_model_file(MODEL_DEFAULT_PATH, MODEL_URL)
+
     m = joblib.load(path)
     expected = _lock_model_deterministic(m)
     return m, expected
 
+
 def predict_one(values_dict, model, expected):
-    # Single-thread reproducibility
     try:
         model.get_booster().set_param({"predictor": "cpu_predictor", "nthread": 1})
     except Exception:
@@ -304,22 +359,9 @@ def predict_one(values_dict, model, expected):
         model.set_params(n_jobs=1, nthread=1, thread_count=1)
     except Exception:
         pass
-
     X = _ordered_df(values_dict, expected)
-
-    # First, try vanilla predict
-    try:
-        y = model.predict(X)
-        return float(np.ravel(y)[0])
-    except Exception as e1:
-        # If CatBoost wants a Pool with feature names, try that
-        try:
-            from catboost import Pool
-            pool = Pool(X, feature_names=list(X.columns))
-            y = model.predict(pool)
-            return float(np.ravel(y)[0])
-        except Exception as e2:
-            raise RuntimeError(f"predict failed: {e1!r} | pool-predict failed: {e2!r}")
+    y = model.predict(X)
+    return float(np.ravel(y)[0])
 
 # ==============================
 # Session state
@@ -344,7 +386,7 @@ st.title(APP_TITLE)
 st.caption("Interactive CatBoost-based seepage discharge predictor (q, m³/s/m). Upload your model or point to a local path.")
 
 # Tabs
-tab_predict, tab_batch, tab_hist = st.tabs(["Predict", "Batch", "History"])
+tab_predict, tab_batch, tab_hist = st.tabs(["Predict", "Batch", "History"]) 
 
 # ==============================
 # PREDICT TAB
@@ -360,8 +402,9 @@ with tab_predict:
             if up_model is not None:
                 st.session_state.model_bytes = up_model.read()
         with c2:
-            # Default points to repo path
-            model_path_str = st.text_input("Or local model path (optional)", value=str(MODEL_DEFAULT_PATH))
+            model_path_str = st.text_input("Or local model path (optional)", value="models/CatBoost.joblib")
+
+        # Try to load model lazily only when predicting
 
         st.markdown("#### Prediction")
         big = "—" if st.session_state.current_pred is None else f"{st.session_state.current_pred:.6f}"
@@ -379,7 +422,7 @@ with tab_predict:
             vals = clip_to_bounds(PRESETS[preset])
             st.session_state.current_inputs = {k: float(v) for k, v in zip(FEATURE_KEYS, vals)}
 
-        # Numeric inputs
+        # Numeric inputs (3–4 per row)
         ordered_keys = FEATURE_KEYS[:]
         help_texts = TOOLTIPS
         for i in range(0, len(ordered_keys), 4):
@@ -409,16 +452,6 @@ with tab_predict:
                     model, expected = load_model(
                         st.session_state.model_bytes, model_path_str if model_path_str else None
                     )
-
-                    # Helpful warning if feature names differ
-                    try:
-                        exp = [str(c) for c in (expected or [])]
-                        ui = [str(c) for c in FEATURE_KEYS]
-                        if exp and set(exp) != set(ui):
-                            st.warning(f"Model feature names differ from UI keys.\nModel expects: {exp}\nUI provides: {ui}")
-                    except Exception:
-                        pass
-
                     y = predict_one(values, model, expected)
                     st.session_state.current_pred = y
                     st.session_state.last_inputs = [values[k] for k in FEATURE_KEYS]
@@ -428,17 +461,7 @@ with tab_predict:
                 except FileNotFoundError as e:
                     st.error(str(e))
                 except Exception as e:
-                    st.error(f"Prediction error: {repr(e)}")
-                    st.exception(e)
-                    # small debug context
-                    try:
-                        st.warning({
-                            "type": type(e).__name__,
-                            "input_keys": list(values.keys()),
-                            "expected_feature_names": expected
-                        })
-                    except Exception:
-                        pass
+                    st.error(f"Prediction error: {e}")
         with c2:
             if st.button("Clear", use_container_width=True):
                 st.session_state.current_pred = None
@@ -462,6 +485,7 @@ with tab_predict:
                     data = json.loads(up.read().decode("utf-8"))
                     for k in FEATURE_KEYS:
                         if k in data:
+                            # allow sci-notation-like strings in JSON
                             st.session_state.current_inputs[k] = float(parse_number(data[k]))
                     st.success("Inputs loaded.")
                 except Exception as e:
@@ -500,7 +524,7 @@ with tab_batch:
     with c1:
         up_model_b = st.file_uploader("Upload .joblib model (if not provided in Predict tab)", type=["joblib"], key="upl_model_batch")
     with c2:
-        model_path_b = st.text_input("Or local model path (optional)", value=str(MODEL_DEFAULT_PATH), key="model_path_b")
+        model_path_b = st.text_input("Or local model path (optional)", value="", key="model_path_b")
 
     up_csv = st.file_uploader("Upload CSV", type=["csv"], key="upl_csv")
     if up_csv is not None:
@@ -543,8 +567,7 @@ with tab_batch:
         except FileNotFoundError as e:
             st.error(str(e))
         except Exception as e:
-            st.error(f"Batch error: {repr(e)}")
-            st.exception(e)
+            st.error(f"Batch error: {e}")
 
 # ==============================
 # HISTORY TAB
